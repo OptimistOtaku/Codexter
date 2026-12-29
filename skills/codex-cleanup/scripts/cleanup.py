@@ -365,6 +365,65 @@ def signature_keys():
     return ("size", "mtime_ns", "ctime_ns", "device", "inode", "sha256")
 
 
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False,
+    )
+
+
+def cleanup_stale_worktrees(repo: Path, base: str = "main", apply_changes: bool = False):
+    """Report or remove clean, linked git worktrees whose branch is merged into base."""
+    repo = repo.resolve()
+    res = _git(repo, "worktree", "list", "--porcelain")
+    if res.returncode != 0:
+        raise Refusal(f"git worktree list failed: {res.stderr.strip()}")
+
+    merged_res = _git(repo, "branch", "--merged", base, "--format=%(refname:short)")
+    if merged_res.returncode != 0:
+        raise Refusal(f"git branch --merged {base} failed: {merged_res.stderr.strip()}")
+    merged_branches = {line.strip() for line in merged_res.stdout.splitlines() if line.strip()}
+
+    worktrees = []
+    current = {}
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            if current:
+                worktrees.append(current)
+                current = {}
+        elif line.startswith("worktree "):
+            current["path"] = line[len("worktree "):].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch "):].strip()
+            current["branch"] = ref.removeprefix("refs/heads/")
+    if current:
+        worktrees.append(current)
+
+    removed, skipped, errors = [], [], []
+    for wt in worktrees[1:]:  # Skip primary worktree.
+        wt_path = Path(wt["path"])
+        branch = wt.get("branch")
+        if not branch or branch not in merged_branches:
+            skipped.append({"path": str(wt_path), "reason": "not merged"})
+            continue
+        status_res = _git(wt_path, "status", "--porcelain")
+        if status_res.returncode != 0 or status_res.stdout.strip():
+            skipped.append({"path": str(wt_path), "reason": "dirty or unreadable"})
+            continue
+        if apply_changes:
+            rm_res = _git(repo, "worktree", "remove", str(wt_path))
+            if rm_res.returncode != 0:
+                errors.append({"path": str(wt_path), "error": rm_res.stderr.strip()})
+                continue
+        removed.append({"path": str(wt_path), "branch": branch})
+
+    if apply_changes:
+        _git(repo, "worktree", "prune")
+
+    status = "dry_run" if not apply_changes else ("partial" if errors else "complete")
+    return {"status": status, "removed": removed, "skipped": skipped, "errors": errors}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -376,8 +435,16 @@ def main():
             command.add_argument("--keep", action="append", default=[])
         if name == "apply":
             command.add_argument("--plan", required=True)
+    wt_cmd = sub.add_parser("worktrees", help="Report or remove clean, merged linked git worktrees.")
+    wt_cmd.add_argument("--repo", default=".")
+    wt_cmd.add_argument("--base", default="main")
+    wt_cmd.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     try:
+        if args.command == "worktrees":
+            result = cleanup_stale_worktrees(Path(args.repo), args.base, args.apply)
+            print(json.dumps(result, sort_keys=True))
+            return 1 if result["errors"] else 0
         workspace, base = locations(args.workspace, args.run)
         code = 0
         if args.command == "init":
