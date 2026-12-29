@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -365,6 +366,71 @@ def signature_keys():
     return ("size", "mtime_ns", "ctime_ns", "device", "inode", "sha256")
 
 
+def _entry_size(path: Path) -> int:
+    if path.is_symlink() or not path.exists():
+        return 0
+    if path.is_file():
+        return path.lstat().st_size
+    total = 0
+    for root, _, files in os.walk(path, followlinks=False):
+        for name in files:
+            fp = Path(root) / name
+            if not fp.is_symlink():
+                try:
+                    total += fp.lstat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def codex_home_cleanup(codex_dir: Path, max_age_days: float = 7.0, dry_run: bool = False):
+    """Opt-in cleanup of stale Codex home temp artifacts (.tmp/git-*, tmp/*, shell_snapshots/*)."""
+    if max_age_days < 0:
+        raise Refusal("--max-age-days must be non-negative.")
+    codex_dir = codex_dir.expanduser().resolve()
+    if not codex_dir.is_dir():
+        return {"status": "dry_run" if dry_run else "complete", "removed": [], "logical_bytes": 0, "errors": []}
+
+    cutoff = datetime.now(timezone.utc).timestamp() - (max_age_days * 86400.0)
+    candidates = []
+    dot_tmp = codex_dir / ".tmp"
+    if dot_tmp.is_dir() and not dot_tmp.is_symlink():
+        candidates.extend(p for p in dot_tmp.iterdir() if p.name.startswith("git-"))
+    for sub in ("tmp", "shell_snapshots"):
+        subdir = codex_dir / sub
+        if subdir.is_dir() and not subdir.is_symlink():
+            candidates.extend(subdir.iterdir())
+
+    removed = []
+    errors = []
+    logical_bytes = 0
+    for item in sorted(candidates):
+        if item.is_symlink():
+            continue
+        try:
+            mtime = item.lstat().st_mtime
+        except OSError as exc:
+            errors.append({"path": str(item), "error": str(exc)})
+            continue
+        if mtime > cutoff:
+            continue
+        size = _entry_size(item)
+        if not dry_run:
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+            except OSError as exc:
+                errors.append({"path": str(item), "error": str(exc)})
+                continue
+        removed.append(str(item))
+        logical_bytes += size
+
+    status = "dry_run" if dry_run else ("partial" if errors else "complete")
+    return {"status": status, "removed": removed, "logical_bytes": logical_bytes, "errors": errors}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -376,8 +442,16 @@ def main():
             command.add_argument("--keep", action="append", default=[])
         if name == "apply":
             command.add_argument("--plan", required=True)
+    ch = sub.add_parser("codex-home", help="Opt-in cleanup of stale ~/.codex temp/snapshot artifacts.")
+    ch.add_argument("--codex-dir", default="~/.codex")
+    ch.add_argument("--max-age-days", type=float, default=7.0)
+    ch.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
+        if args.command == "codex-home":
+            result = codex_home_cleanup(Path(args.codex_dir), args.max_age_days, args.dry_run)
+            print(json.dumps(result, sort_keys=True))
+            return 1 if result["errors"] else 0
         workspace, base = locations(args.workspace, args.run)
         code = 0
         if args.command == "init":
