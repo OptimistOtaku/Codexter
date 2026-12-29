@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
 VERSION = 1
@@ -356,9 +357,30 @@ def apply(workspace, base, plan_id):
         receipt["status"] = "partial" if receipt["errors"] else "complete"
         receipt["finished_at"] = now()
         save_receipt(receipt_path, receipt)
+        clipboard_removed = cleanup_stale_clipboard_images()
         return {"status": receipt["status"], "receipt": str(receipt_path),
                 "deleted_files": len(receipt["deleted"]), "logical_bytes": receipt["logical_bytes"],
+                "clipboard_images_removed": clipboard_removed,
                 "errors": len(receipt["errors"])}, 1 if receipt["errors"] else 0
+
+
+def cleanup_stale_clipboard_images(max_age_days: float = 1.0) -> int:
+    """Automatically remove stale codex-clipboard-*.png files from system temp."""
+    tmp_dir = Path(tempfile.gettempdir())
+    if not tmp_dir.is_dir():
+        return 0
+    cutoff = datetime.now(timezone.utc).timestamp() - (max_age_days * 86400.0)
+    removed = 0
+    for item in tmp_dir.glob("codex-clipboard-*.png"):
+        if item.is_symlink() or not item.is_file():
+            continue
+        try:
+            if item.lstat().st_mtime <= cutoff:
+                item.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def signature_keys():
