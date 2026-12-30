@@ -71,3 +71,32 @@ If a candidate changes or a deletion fails, inspect the receipt and create a
 new preview after resolving the cause. An existing receipt prevents replaying
 the same plan. Filesystem checks cannot make concurrent external writes and
 deletions atomic, so keep writers stopped throughout maintenance.
+
+## Optional Git worktree maintenance
+
+Use this separate command for explicitly requested Git maintenance. Stop work
+in the relevant checkouts first. Preview lists protected and unknown worktrees.
+Only paths explicitly marked finished by the operator are eligible for removal.
+
+```text
+python <skill-dir>/scripts/cleanup.py worktrees --repo <repo> --base main --finished <absolute-worktree-path>
+python <skill-dir>/scripts/cleanup.py worktrees --repo <repo> --apply <returned-plan-id>
+```
+
+Repeat `--finished` for each checkout whose task is complete and whose local
+files are disposable. Omit it for an inventory-only preview. Review the JSON
+report at the returned path before applying. The plan binds each eligible
+path, branch, commit and directory identity to the repository and base commit.
+Plans and receipts are kept in `codexter-worktree-maintenance/` under Git's
+common metadata directory.
+
+The primary checkout, selected checkout, checkout containing the current
+directory, base branch, locked, detached, missing and unreadable worktrees
+are protected. A candidate must belong to the same repository, be merged
+into the local base branch and have no modified, untracked or ignored files.
+Worktrees with assume-unchanged or skip-worktree index entries are preserved
+because Git status can hide edits to those files, including in sparse checkouts.
+Apply repeats these checks immediately before Git's normal worktree removal.
+It records changed or failed candidates in the receipt. Repository-wide
+pruning is outside this command's scope. An existing receipt prevents replay.
+Keep writers stopped throughout maintenance.
