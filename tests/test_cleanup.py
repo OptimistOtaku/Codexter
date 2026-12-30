@@ -340,5 +340,134 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual((plan["status"], plan["delete_files"]), ("planned", 1))
 
 
+class HomeCleanupTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        self.fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(self.fixture.cleanup)
+        self.home = Path(self.fixture.name).resolve() / ".codex"
+        self.home.mkdir()
+        (self.home / "config.toml").touch()
+        for name in ("sessions", ".tmp", "tmp", "shell_snapshots"):
+            (self.home / name).mkdir()
+        self.old = time.time() - 10 * 86400
+
+    def candidate(self):
+        directory = self.home / ".tmp/git-Ab1234"
+        directory.mkdir()
+        file = directory / "scratch"
+        file.write_text("old")
+        for path in (file, directory):
+            os.utime(path, (self.old, self.old))
+        return file
+
+    def preview(self):
+        result, code = cleanup.home_maintenance(self.home, None)
+        self.assertEqual(code, 0)
+        return result
+
+    def test_tracked_descendant_preserves_whole_candidate(self):
+        file = self.candidate()
+        # A dotfiles repository can contain the home as a subdirectory.
+        repo = self.home.parent
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-f", "--", str(file)], check=True)
+        file.write_text("uncommitted")
+        sibling = file.parent / "sibling"
+        sibling.write_text("keep")
+        for path in (file, sibling, file.parent):
+            os.utime(path, (self.old, self.old))
+        plan = self.preview()
+        self.assertEqual(plan["candidates"], 0)
+        cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual(file.read_text(), "uncommitted")
+        self.assertTrue(sibling.exists())
+
+    def test_snapshot_staged_after_preview_is_preserved(self):
+        subprocess.run(["git", "init", str(self.home)], check=True, capture_output=True)
+        file = self.home / "shell_snapshots/12345678-1234-1234-1234-123456789abc.123.sh"
+        file.write_text("keep")
+        os.utime(file, (self.old, self.old))
+        plan = self.preview()
+        self.assertEqual(plan["candidates"], 1)
+        subprocess.run(["git", "-C", str(self.home), "add", "-f", "--", str(file)], check=True)
+        result, code = cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual((code, result["deleted_files"], result["errors"]), (1, 0, 1))
+        self.assertTrue(file.exists())
+
+    def test_home_git_inspection_failure_preserves_candidate(self):
+        file = self.candidate()
+        plan = self.preview()
+        with patch.object(subprocess, "run", side_effect=FileNotFoundError):
+            with self.assertRaises(cleanup.Refusal):
+                self.preview()
+            result, code = cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual((code, result["deleted_files"]), (1, 0))
+        self.assertTrue(file.exists())
+
+    def test_recent_descendant_preserves_directory(self):
+        file = self.candidate()
+        file.write_text("new")
+        plan = self.preview()
+        self.assertEqual(plan["candidates"], 0)
+        cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertTrue(file.exists())
+
+    def test_invalid_ages(self):
+        file = self.candidate()
+        for age in (float("nan"), float("inf"), float("-inf"), -1):
+            with self.subTest(age=age), self.assertRaises(cleanup.Refusal):
+                cleanup.home_maintenance(self.home, age)
+        self.assertTrue(file.exists())
+        self.assertFalse((self.home / "codexter-home-maintenance").exists())
+
+    def test_unrelated_root_refused(self):
+        with self.assertRaises((cleanup.Refusal, OSError)):
+            cleanup.home_maintenance(self.home.parent, None)
+        with self.assertRaises(cleanup.Refusal):
+            cleanup.home_maintenance(Path(self.home.anchor), None)
+
+    def test_linked_home_and_candidate(self):
+        file = self.candidate()
+        link = self.home.parent / "linked"
+        try:
+            link.symlink_to(self.home, target_is_directory=True)
+            (file.parent / "linked").symlink_to(self.home / "sessions", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaises(cleanup.Refusal):
+            cleanup.home_maintenance(link, None)
+        self.assertEqual(self.preview()["candidates"], 0)
+        self.assertTrue(file.exists())
+
+    def test_changed_file_preserved_and_recorded(self):
+        file = self.candidate()
+        plan = self.preview()
+        file.write_text("changed")
+        result, code = cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual(code, 1)
+        self.assertEqual(file.read_text(), "changed")
+        receipt = json.loads(Path(result["receipt"]).read_text())
+        self.assertEqual(receipt["deleted"], [])
+        self.assertEqual(len(receipt["errors"]), 1)
+
+    def test_preview_apply_and_unknown_entries(self):
+        file = self.candidate()
+        unknown = []
+        for name in ("tmp/unknown", "shell_snapshots/unknown.sh"):
+            path = self.home / name
+            path.write_text("keep")
+            os.utime(path, (self.old, self.old))
+            unknown.append(path)
+        plan = self.preview()
+        self.assertTrue(file.exists())
+        self.assertEqual(plan["candidates"], 1)
+        result, code = cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual(code, 0)
+        self.assertFalse(file.parent.exists())
+        self.assertTrue(all(path.exists() for path in unknown))
+        self.assertEqual(result["deleted_files"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
