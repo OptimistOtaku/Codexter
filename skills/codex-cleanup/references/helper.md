@@ -27,3 +27,45 @@ Stop all writers before plan/apply. This is a cleanup helper for a trusted quies
 Validation errors exit `2` without deletion. A filesystem failure during apply may leave partial deletion; exit `1` and a receipt report exactly what succeeded. Already-applied plans return their existing receipt, preventing replay from re-deleting recreated files. Use a new plan for new scratch data. An unexpectedly missing/tampered receipt is not proof of completion.
 
 Nothing touches old unregistered scratch files, shared caches or other runs. Review those separately using creation records. Do not move important material into this helper's disposable trees to bypass its scope.
+
+## Optional Codex home maintenance
+
+For explicitly requested home maintenance, run the separate `codex-home`
+command. Close other Codex sessions and stop writers before preview and apply.
+The command uses `CODEX_HOME` when set, otherwise `~/.codex`. An explicit
+`--codex-dir` overrides that location. The directory must contain a regular
+`config.toml` and a real `sessions/` directory. Filesystem roots, symbolic links
+and Windows reparse points (including junctions) are refused as home paths.
+
+```text
+python <skill-dir>/scripts/cleanup.py codex-home --max-age-days 7
+python <skill-dir>/scripts/cleanup.py codex-home --apply <returned-plan-id>
+```
+
+Preview is the default (`--dry-run` is also accepted). The retention period
+must be finite and non-negative. Eligibility is limited to:
+
+- Directories named `git-` followed by six ASCII alphanumeric characters
+  directly under `.tmp/`, matching Codex's temporary Git artifacts.
+- Regular shell snapshot files named `<uuid>.<numeric-timestamp>.sh` directly
+  under `shell_snapshots/`.
+- Every descendant of an eligible directory must be old enough, readable,
+  on the same filesystem and free of links, special files and protected names.
+  A single blocker preserves the whole candidate.
+
+All entries under `tmp/` and unrecognized entries under the other categories
+are reported and preserved. The naming conventions identify candidate artifacts,
+so review their contents and confirm they are disposable before applying.
+
+Open the JSON file at the returned `report` path. It lists each candidate,
+its individual files and directories, fingerprints, retention period and skipped
+entries. Apply requires that saved plan ID and uses its original retention period.
+Plans and receipts are stored under `codexter-home-maintenance/` in the selected
+Codex home. Apply checks each candidate against the saved snapshot and records
+changed candidates, deletion failures, deleted files and removed directories
+in the receipt. Directories are removed only when empty.
+
+If a candidate changes or a deletion fails, inspect the receipt and create a
+new preview after resolving the cause. An existing receipt prevents replaying
+the same plan. Filesystem checks cannot make concurrent external writes and
+deletions atomic, so keep writers stopped throughout maintenance.

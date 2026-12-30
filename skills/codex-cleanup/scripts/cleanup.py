@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
+import math
 import stat
 import subprocess
 import sys
@@ -366,69 +366,189 @@ def signature_keys():
     return ("size", "mtime_ns", "ctime_ns", "device", "inode", "sha256")
 
 
-def _entry_size(path: Path) -> int:
-    if path.is_symlink() or not path.exists():
-        return 0
-    if path.is_file():
-        return path.lstat().st_size
-    total = 0
-    for root, _, files in os.walk(path, followlinks=False):
-        for name in files:
-            fp = Path(root) / name
-            if not fp.is_symlink():
-                try:
-                    total += fp.lstat().st_size
-                except OSError:
-                    pass
-    return total
+# Home maintenance has its own ownership checks and audit records.
+HOME_GIT_RE = re.compile(r"git-[A-Za-z0-9]{6}\Z")
+HOME_SNAPSHOT_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9]+\.sh\Z"
+)
 
 
-def codex_home_cleanup(codex_dir: Path, max_age_days: float = 7.0, dry_run: bool = False):
-    """Opt-in cleanup of stale Codex home temp artifacts (.tmp/git-*, tmp/*, shell_snapshots/*)."""
-    if max_age_days < 0:
-        raise Refusal("--max-age-days must be non-negative.")
-    codex_dir = codex_dir.expanduser().resolve()
-    if not codex_dir.is_dir():
-        return {"status": "dry_run" if dry_run else "complete", "removed": [], "logical_bytes": 0, "errors": []}
+def home_location(value):
+    path = Path(value).expanduser().absolute()
+    if ".." in path.parts or path == Path(path.anchor):
+        raise Refusal("Codex home must be a non-root directory without parent traversal.")
+    check_path(path)
+    plain_file(path / "config.toml")
+    sessions = path / "sessions"
+    check_path(sessions)
+    if not sessions.is_dir():
+        raise Refusal("Codex home must contain config.toml and sessions/.")
+    return path
 
-    cutoff = datetime.now(timezone.utc).timestamp() - (max_age_days * 86400.0)
-    candidates = []
-    dot_tmp = codex_dir / ".tmp"
-    if dot_tmp.is_dir() and not dot_tmp.is_symlink():
-        candidates.extend(p for p in dot_tmp.iterdir() if p.name.startswith("git-"))
-    for sub in ("tmp", "shell_snapshots"):
-        subdir = codex_dir / sub
-        if subdir.is_dir() and not subdir.is_symlink():
-            candidates.extend(subdir.iterdir())
 
-    removed = []
-    errors = []
-    logical_bytes = 0
-    for item in sorted(candidates):
-        if item.is_symlink():
+def home_identity(path):
+    info = path.lstat()
+    return {"device": info.st_dev, "inode": info.st_ino}
+
+
+def home_age(days):
+    if not math.isfinite(days) or days < 0:
+        raise Refusal("--max-age-days must be finite and non-negative.")
+    return days
+
+
+def home_tree(home, path, reference, days):
+    """Inspect an entire candidate before making any descendant eligible."""
+    check_path(path)
+    info = path.lstat()
+    if info.st_dev != home.lstat().st_dev:
+        raise Refusal(f"Different filesystem: {path}")
+    if path.name.casefold() in PROTECTED or path.name.casefold().startswith(".env"):
+        raise Refusal(f"Protected entry: {path}")
+    if (reference - info.st_mtime) / 86400 < days:
+        raise Refusal(f"Recent entry: {path}")
+    relative = path.relative_to(home).as_posix()
+    if stat.S_ISREG(info.st_mode):
+        entry = {"path": relative, "kind": "file", **signature(path)}
+        if (reference - entry["mtime_ns"] / 1e9) / 86400 < days:
+            raise Refusal(f"Recent entry: {path}")
+        return [entry]
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refusal(f"Unsupported entry: {path}")
+    entry = {"path": relative, "kind": "directory", **home_identity(path),
+             "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
+    entries = [entry]
+    for child in sorted(path.iterdir()):
+        entries.extend(home_tree(home, child, reference, days))
+    return entries
+
+
+def home_scan(home, reference, days):
+    candidates, skipped = [], []
+    for name in (".tmp", "tmp", "shell_snapshots"):
+        directory = home / name
+        if not os.path.lexists(directory):
             continue
-        try:
-            mtime = item.lstat().st_mtime
-        except OSError as exc:
-            errors.append({"path": str(item), "error": str(exc)})
-            continue
-        if mtime > cutoff:
-            continue
-        size = _entry_size(item)
-        if not dry_run:
+        check_path(directory)
+        if not directory.is_dir():
+            raise Refusal(f"Expected directory: {directory}")
+        for path in sorted(directory.iterdir()):
+            relative = path.relative_to(home).as_posix()
             try:
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-            except OSError as exc:
-                errors.append({"path": str(item), "error": str(exc)})
-                continue
-        removed.append(str(item))
-        logical_bytes += size
+                check_path(path)
+                info = path.lstat()
+                eligible = (
+                    name == ".tmp" and HOME_GIT_RE.fullmatch(path.name)
+                    and stat.S_ISDIR(info.st_mode)
+                    or name == "shell_snapshots" and HOME_SNAPSHOT_RE.fullmatch(path.name)
+                    and stat.S_ISREG(info.st_mode)
+                )
+                if not eligible:
+                    raise Refusal("Unrecognized disposable artifact")
+                candidates.append({"path": relative, "parent_identity": home_identity(directory),
+                                   "entries": home_tree(home, path, reference, days)})
+            except (OSError, Refusal, RecursionError) as exc:
+                skipped.append({"path": relative, "reason": str(exc)})
+    return candidates, skipped
 
-    status = "dry_run" if dry_run else ("partial" if errors else "complete")
-    return {"status": status, "removed": removed, "logical_bytes": logical_bytes, "errors": errors}
+
+def home_maintenance(codex_dir, days, apply_id=None):
+    if days is not None:
+        home_age(days)
+    home = home_location(codex_dir)
+    audit = home / "codexter-home-maintenance"
+    check_path(audit)
+    audit.mkdir(exist_ok=True)
+    with locked(audit):
+        if apply_id is None:
+            days = 7.0 if days is None else days
+            reference = datetime.now(timezone.utc).timestamp()
+            candidates, skipped = home_scan(home, reference, days)
+            plan_id = uuid.uuid4().hex
+            value = {"schema": VERSION, "id": plan_id, "home": str(home),
+                     "home_identity": home_identity(home), "reference": reference,
+                     "max_age_days": days, "candidates": candidates, "skipped": skipped}
+            value["digest"] = digest(value)
+            report = audit / f"{plan_id}.plan.json"
+            write_new(report, value)
+            return {"status": "planned", "plan": plan_id, "report": str(report),
+                    "candidates": len(candidates), "skipped": skipped}, 0
+        if days is not None:
+            raise Refusal("Apply uses the retention period saved in the plan.")
+        return home_apply(home, audit, apply_id)
+
+
+def home_apply(home, audit, plan_id):
+    if not ID_RE.fullmatch(plan_id):
+        raise Refusal("Use the saved hexadecimal plan ID.")
+    value = read_json(audit / f"{plan_id}.plan.json")
+    checksum = value.pop("digest", None)
+    if (checksum != digest(value) or value.get("schema") != VERSION
+            or value.get("id") != plan_id or value.get("home") != str(home)
+            or value.get("home_identity") != home_identity(home)):
+        raise Refusal("Home plan integrity or identity mismatch.")
+    days = home_age(value["max_age_days"])
+    reference = value["reference"]
+    if not math.isfinite(reference) or reference > datetime.now(timezone.utc).timestamp():
+        raise Refusal("Invalid plan reference time.")
+    receipt_path = audit / f"{plan_id}.receipt.json"
+    receipt = {"schema": VERSION, "plan": plan_id, "plan_digest": checksum,
+               "status": "in_progress", "started_at": now(), "deleted": [],
+               "removed_directories": [], "errors": [], "logical_bytes": 0}
+    write_new(receipt_path, receipt)
+    try:
+        # Reconstruct eligibility independently; never execute arbitrary paths from JSON.
+        current, _ = home_scan(home, reference, days)
+        by_path = {candidate["path"]: candidate for candidate in current}
+        for candidate in value["candidates"]:
+            relative = candidate["path"]
+            if by_path.get(relative) != candidate:
+                receipt["errors"].append({"path": relative, "error": "Candidate changed or is no longer eligible."})
+                save_receipt(receipt_path, receipt)
+                continue
+            try:
+                root = home / relative
+                entries = candidate["entries"]
+                if home_tree(home, root, reference, days) != entries:
+                    raise Refusal("Candidate changed after preflight.")
+                directories = {entry["path"]: entry for entry in entries if entry["kind"] == "directory"}
+                for entry in sorted(entries, key=lambda e: e["path"].count("/"), reverse=True):
+                    path = home / entry["path"]
+                    home_location(home)
+                    if home_identity(home) != value["home_identity"]:
+                        raise Refusal("Codex home identity changed.")
+                    check_path(path)
+                    if home_identity(root.parent) != candidate["parent_identity"]:
+                        raise Refusal("Artifact category directory changed.")
+                    for parent in path.parents:
+                        if parent == home:
+                            break
+                        expected = directories.get(parent.relative_to(home).as_posix())
+                        if expected and home_identity(parent) != {key: expected[key] for key in ("device", "inode")}:
+                            raise Refusal(f"Directory identity changed: {parent}")
+                    if entry["kind"] == "file":
+                        if signature(path) != {key: entry[key] for key in signature_keys()}:
+                            raise Refusal(f"File changed: {path}")
+                        path.unlink()
+                        receipt["deleted"].append(entry["path"])
+                        receipt["logical_bytes"] += entry["size"]
+                    else:
+                        if home_identity(path) != {key: entry[key] for key in ("device", "inode")}:
+                            raise Refusal(f"Directory identity changed: {path}")
+                        path.rmdir()  # Fails if any unexpected descendant remains.
+                        receipt["removed_directories"].append(entry["path"])
+                    save_receipt(receipt_path, receipt)
+            except (OSError, Refusal, RecursionError) as exc:
+                receipt["errors"].append({"path": relative, "error": str(exc)})
+                save_receipt(receipt_path, receipt)
+    except (OSError, Refusal, RecursionError) as exc:
+        receipt["errors"].append({"path": str(home), "error": str(exc)})
+    receipt["status"] = "partial" if receipt["errors"] else "complete"
+    receipt["finished_at"] = now()
+    save_receipt(receipt_path, receipt)
+    return {"status": receipt["status"], "receipt": str(receipt_path),
+            "deleted_files": len(receipt["deleted"]), "logical_bytes": receipt["logical_bytes"],
+            "errors": len(receipt["errors"])}, 1 if receipt["errors"] else 0
 
 
 def main():
@@ -443,15 +563,17 @@ def main():
         if name == "apply":
             command.add_argument("--plan", required=True)
     ch = sub.add_parser("codex-home", help="Opt-in cleanup of stale ~/.codex temp/snapshot artifacts.")
-    ch.add_argument("--codex-dir", default="~/.codex")
-    ch.add_argument("--max-age-days", type=float, default=7.0)
-    ch.add_argument("--dry-run", action="store_true")
+    ch.add_argument("--codex-dir", default=os.environ.get("CODEX_HOME") or "~/.codex")
+    ch.add_argument("--max-age-days", type=float)
+    mode = ch.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview (default).")
+    mode.add_argument("--apply", metavar="PLAN_ID", help="Apply a saved preview.")
     args = parser.parse_args()
     try:
         if args.command == "codex-home":
-            result = codex_home_cleanup(Path(args.codex_dir), args.max_age_days, args.dry_run)
+            result, code = home_maintenance(args.codex_dir, args.max_age_days, args.apply)
             print(json.dumps(result, sort_keys=True))
-            return 1 if result["errors"] else 0
+            return code
         workspace, base = locations(args.workspace, args.run)
         code = 0
         if args.command == "init":
