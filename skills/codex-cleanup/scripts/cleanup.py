@@ -178,11 +178,17 @@ def manifest_for(workspace, base):
     return manifest
 
 
+def git_environment():
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANG": "C"})
+
+    return env
+
+
 def tracked_files(workspace, base):
     nearest_metadata = next((parent for parent in (workspace, *workspace.parents)
                              if os.path.lexists(parent / ".git")), None)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update({"GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANG": "C"})
+    env = git_environment()
 
     def git(*args):
         try:
@@ -365,63 +371,147 @@ def signature_keys():
     return ("size", "mtime_ns", "ctime_ns", "device", "inode", "sha256")
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False,
-    )
+def _git(repo, *args):
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_environment(),
+            timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refusal(f"Git inspection failed: {exc}") from exc
 
 
-def cleanup_stale_worktrees(repo: Path, base: str = "main", apply_changes: bool = False):
-    """Report or remove clean, linked git worktrees whose branch is merged into base."""
-    repo = repo.resolve()
-    res = _git(repo, "worktree", "list", "--porcelain")
-    if res.returncode != 0:
-        raise Refusal(f"git worktree list failed: {res.stderr.strip()}")
+def git_output(repo, *args):
+    result = _git(repo, *args)
+    if result.returncode:
+        raise Refusal(f"Git {' '.join(args)} failed: {os.fsdecode(result.stderr)}")
+    return result.stdout
 
-    merged_res = _git(repo, "branch", "--merged", base, "--format=%(refname:short)")
-    if merged_res.returncode != 0:
-        raise Refusal(f"git branch --merged {base} failed: {merged_res.stderr.strip()}")
-    merged_branches = {line.strip() for line in merged_res.stdout.splitlines() if line.strip()}
 
-    worktrees = []
-    current = {}
-    for line in res.stdout.splitlines():
-        if not line.strip():
+def git_path(repo, *args):
+    return Path(os.fsdecode(git_output(repo, *args).removesuffix(b"\n")))
+
+
+def worktree_repository(repo):
+    repo = repo.resolve(strict=True)
+    metadata = next((p for p in (repo, *repo.parents) if os.path.lexists(p / ".git")), None)
+    root = git_path(repo, "rev-parse", "--show-toplevel")
+    if metadata is None or root != metadata:
+        raise Refusal("Git repository identity mismatch.")
+    common = git_path(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    check_path(common)
+    return root, common
+
+
+def worktree_list(repo):
+    worktrees, current = [], {}
+    for field in git_output(repo, "worktree", "list", "--porcelain", "-z").split(b"\0"):
+        if not field:
             if current:
                 worktrees.append(current)
                 current = {}
-        elif line.startswith("worktree "):
-            current["path"] = line[len("worktree "):].strip()
-        elif line.startswith("branch "):
-            ref = line[len("branch "):].strip()
-            current["branch"] = ref.removeprefix("refs/heads/")
-    if current:
-        worktrees.append(current)
-
-    removed, skipped, errors = [], [], []
-    for wt in worktrees[1:]:  # Skip primary worktree.
-        wt_path = Path(wt["path"])
-        branch = wt.get("branch")
-        if not branch or branch not in merged_branches:
-            skipped.append({"path": str(wt_path), "reason": "not merged"})
             continue
-        status_res = _git(wt_path, "status", "--porcelain")
-        if status_res.returncode != 0 or status_res.stdout.strip():
-            skipped.append({"path": str(wt_path), "reason": "dirty or unreadable"})
-            continue
-        if apply_changes:
-            rm_res = _git(repo, "worktree", "remove", str(wt_path))
-            if rm_res.returncode != 0:
-                errors.append({"path": str(wt_path), "error": rm_res.stderr.strip()})
-                continue
-        removed.append({"path": str(wt_path), "branch": branch})
+        key, _, value = field.partition(b" ")
+        current[os.fsdecode(key)] = os.fsdecode(value)
+    return worktrees
 
-    if apply_changes:
-        _git(repo, "worktree", "prune")
 
-    status = "dry_run" if not apply_changes else ("partial" if errors else "complete")
-    return {"status": status, "removed": removed, "skipped": skipped, "errors": errors}
+def worktree_candidate(repo, common, primary, base_ref, base_commit, entry, finished):
+    path = Path(entry["worktree"])
+    if path == primary or path == repo or path == Path.cwd() or path in Path.cwd().parents:
+        raise Refusal("Protected checkout")
+    if "locked" in entry or "prunable" in entry or "detached" in entry or "bare" in entry:
+        raise Refusal("Locked, detached, missing or bare checkout")
+    branch = entry.get("branch")
+    if not branch or branch == base_ref:
+        raise Refusal("Protected base branch or unknown branch")
+    if str(path) not in finished:
+        raise Refusal("No explicit finished-worktree record")
+    check_path(path)
+    root, actual_common = worktree_repository(path)
+    if root != path or actual_common != common:
+        raise Refusal("Worktree repository identity mismatch")
+    head = os.fsdecode(git_output(path, "rev-parse", "HEAD")).rstrip("\n")
+    actual_branch = os.fsdecode(git_output(path, "symbolic-ref", "HEAD")).rstrip("\n")
+    if head != entry.get("HEAD") or actual_branch != branch:
+        raise Refusal("Worktree branch or commit changed")
+    if _git(repo, "merge-base", "--is-ancestor", head, base_commit).returncode:
+        raise Refusal("Worktree commit is not merged into base")
+    if git_output(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=none"):
+        raise Refusal("Modified, ignored or untracked files")
+    info = path.stat()
+    return {"path": str(path), "branch": branch, "commit": head,
+            "device": info.st_dev, "inode": info.st_ino}
+
+
+def worktree_scan(repo, common, base, finished):
+    base_ref = "refs/heads/" + base
+    base_commit = os.fsdecode(git_output(repo, "rev-parse", "--verify", base_ref + "^{commit}")).rstrip("\n")
+    worktrees = worktree_list(repo)
+    if not worktrees:
+        raise Refusal("Git returned no worktrees")
+    primary = Path(worktrees[0]["worktree"])
+    candidates, skipped = [], []
+    for entry in worktrees:
+        try:
+            candidates.append(worktree_candidate(repo, common, primary, base_ref, base_commit, entry, finished))
+        except (OSError, Refusal) as exc:
+            skipped.append({"path": entry["worktree"], "reason": str(exc)})
+    return base_commit, candidates, skipped
+
+
+def cleanup_stale_worktrees(repo, base=None, finished=(), apply_id=None):
+    """Separate, plan-first maintenance of explicitly finished Git worktrees."""
+    repo, common = worktree_repository(repo)
+    audit = common / "codexter-worktree-maintenance"
+    check_path(audit)
+    audit.mkdir(exist_ok=True)
+    with locked(audit):
+        if apply_id is None:
+            base = base or "main"
+            finished = sorted({str(Path(path).absolute()) for path in finished})
+            base_commit, candidates, skipped = worktree_scan(repo, common, base, finished)
+            plan_id = uuid.uuid4().hex
+            value = {"schema": VERSION, "id": plan_id, "repo": str(repo), "common": str(common),
+                     "base": base, "base_commit": base_commit, "finished": finished,
+                     "candidates": candidates, "skipped": skipped}
+            value["digest"] = digest(value)
+            report = audit / f"{plan_id}.plan.json"
+            write_new(report, value)
+            return {"status": "planned", "plan": plan_id, "report": str(report),
+                    "candidates": candidates, "skipped": skipped, "errors": []}
+        if base is not None or finished or not ID_RE.fullmatch(apply_id):
+            raise Refusal("Apply requires a saved plan ID and uses its recorded base and finished paths.")
+        value = read_json(audit / f"{apply_id}.plan.json")
+        checksum = value.pop("digest", None)
+        if (checksum != digest(value) or value.get("schema") != VERSION
+                or value.get("id") != apply_id or value.get("repo") != str(repo)
+                or value.get("common") != str(common)):
+            raise Refusal("Worktree plan integrity or repository mismatch")
+        receipt_path = audit / f"{apply_id}.receipt.json"
+        receipt = {"schema": VERSION, "plan": apply_id, "plan_digest": checksum,
+                   "status": "in_progress", "started_at": now(), "deleted": [],
+                   "logical_bytes": 0, "errors": []}
+        write_new(receipt_path, receipt)
+        for candidate in value["candidates"]:
+            path = candidate["path"]
+            try:
+                if worktree_repository(repo) != (repo, common):
+                    raise Refusal("Repository identity changed")
+                commit, current, _ = worktree_scan(repo, common, value["base"], value["finished"])
+                if commit != value["base_commit"] or candidate not in current:
+                    raise Refusal("Worktree or base changed or is no longer eligible")
+                git_output(repo, "worktree", "remove", "--", path)
+                receipt["deleted"].append(candidate)
+            except (OSError, Refusal) as exc:
+                receipt["errors"].append({"path": path, "error": str(exc)})
+            save_receipt(receipt_path, receipt)
+        receipt["status"] = "partial" if receipt["errors"] else "complete"
+        receipt["finished_at"] = now()
+        save_receipt(receipt_path, receipt)
+        return {"status": receipt["status"], "receipt": str(receipt_path),
+                "removed": receipt["deleted"], "errors": receipt["errors"]}
 
 
 def main():
@@ -437,12 +527,13 @@ def main():
             command.add_argument("--plan", required=True)
     wt_cmd = sub.add_parser("worktrees", help="Report or remove clean, merged linked git worktrees.")
     wt_cmd.add_argument("--repo", default=".")
-    wt_cmd.add_argument("--base", default="main")
-    wt_cmd.add_argument("--apply", action="store_true")
+    wt_cmd.add_argument("--base", help="Local base branch (default: main).")
+    wt_cmd.add_argument("--finished", action="append", default=[], help="Explicitly mark a finished worktree path for preview.")
+    wt_cmd.add_argument("--apply", metavar="PLAN_ID")
     args = parser.parse_args()
     try:
         if args.command == "worktrees":
-            result = cleanup_stale_worktrees(Path(args.repo), args.base, args.apply)
+            result = cleanup_stale_worktrees(Path(args.repo), args.base, args.finished, args.apply)
             print(json.dumps(result, sort_keys=True))
             return 1 if result["errors"] else 0
         workspace, base = locations(args.workspace, args.run)

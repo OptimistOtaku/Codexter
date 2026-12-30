@@ -27,3 +27,30 @@ Stop all writers before plan/apply. This is a cleanup helper for a trusted quies
 Validation errors exit `2` without deletion. A filesystem failure during apply may leave partial deletion; exit `1` and a receipt report exactly what succeeded. Already-applied plans return their existing receipt, preventing replay from re-deleting recreated files. Use a new plan for new scratch data. An unexpectedly missing/tampered receipt is not proof of completion.
 
 Nothing touches old unregistered scratch files, shared caches or other runs. Review those separately using creation records. Do not move important material into this helper's disposable trees to bypass its scope.
+
+## Optional Git worktree maintenance
+
+Use this separate command for explicitly requested Git maintenance. Stop work
+in the relevant checkouts first. Preview lists protected and unknown worktrees.
+Only paths explicitly marked finished by the operator are eligible for removal.
+
+```text
+python <skill-dir>/scripts/cleanup.py worktrees --repo <repo> --base main --finished <absolute-worktree-path>
+python <skill-dir>/scripts/cleanup.py worktrees --repo <repo> --apply <returned-plan-id>
+```
+
+Repeat `--finished` for each checkout whose task is complete and whose local
+files are disposable. Omit it for an inventory-only preview. Review the JSON
+report at the returned path before applying. The plan binds each eligible
+path, branch, commit and directory identity to the repository and base commit.
+Plans and receipts are kept in `codexter-worktree-maintenance/` under Git's
+common metadata directory.
+
+The primary checkout, selected checkout, checkout containing the current
+directory, base branch, locked, detached, missing and unreadable worktrees
+are protected. A candidate must belong to the same repository, be merged
+into the local base branch and have no modified, untracked or ignored files.
+Apply repeats these checks immediately before Git's normal worktree removal.
+It records changed or failed candidates in the receipt. Repository-wide
+pruning is outside this command's scope. An existing receipt prevents replay.
+Keep writers stopped throughout maintenance.

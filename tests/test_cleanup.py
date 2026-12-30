@@ -340,5 +340,97 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual((plan["status"], plan["delete_files"]), ("planned", 1))
 
 
+class WorktreeCleanupTests(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-b", "main")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "--allow-empty", "-m", "initial")
+
+    def git(self, *args, repo=None):
+        return subprocess.run(["git", "-C", str(repo or self.repo), *args],
+                              env=cleanup.git_environment(), check=True, capture_output=True)
+
+    def checkout(self, name="finished", branch=None):
+        path = self.root / name
+        self.git("worktree", "add", "-b", branch or name, str(path))
+        return path
+
+    def preview(self, *paths, repo=None):
+        return cleanup.cleanup_stale_worktrees(repo or self.repo, finished=paths)
+
+    def apply(self, plan, repo=None):
+        return cleanup.cleanup_stale_worktrees(repo or self.repo, apply_id=plan["plan"])
+
+    def test_explicit_finished_checkout_removed_and_unknown_preserved(self):
+        target = self.checkout("with spaces", "finished")
+        unknown = self.checkout("unknown")
+        plan = self.preview(target)
+        self.assertEqual([e["path"] for e in plan["candidates"]], [str(target)])
+        self.assertTrue(target.exists())
+        result = self.apply(plan)
+        self.assertEqual(result["status"], "complete")
+        self.assertFalse(target.exists())
+        self.assertTrue(unknown.exists())
+        self.assertTrue(Path(result["receipt"]).exists())
+
+    def test_ignored_and_untracked_files(self):
+        target = self.checkout()
+        (self.repo / ".git/info/exclude").write_text(".env\n")
+        for name in (".env", "untracked"):
+            file = target / name
+            file.write_text("keep")
+            self.assertEqual(self.preview(target)["candidates"], [])
+            file.unlink()
+
+    def test_current_and_selected_checkout_protected(self):
+        target = self.checkout()
+        previous = Path.cwd()
+        try:
+            os.chdir(target)
+            self.assertEqual(self.preview(target)["candidates"], [])
+        finally:
+            os.chdir(previous)
+        self.assertEqual(self.preview(target, repo=target)["candidates"], [])
+
+    def test_primary_base_locked_detached_missing_protected(self):
+        self.git("checkout", "--detach")
+        base = self.root / "base"
+        self.git("worktree", "add", str(base), "main")
+        locked = self.checkout("locked")
+        self.git("worktree", "lock", str(locked))
+        detached = self.root / "detached"
+        self.git("worktree", "add", "--detach", str(detached))
+        missing = self.checkout("missing")
+        missing.rename(self.root / "moved")
+        plan = self.preview(self.repo, base, locked, detached, missing)
+        self.assertEqual(plan["candidates"], [])
+        before = self.git("worktree", "list", "--porcelain", "-z").stdout
+        self.apply(plan)
+        self.assertEqual(before, self.git("worktree", "list", "--porcelain", "-z").stdout)
+
+    def test_git_environment_isolated(self):
+        target = self.checkout()
+        other = self.root / "other"
+        other.mkdir()
+        self.git("init", repo=other)
+        with patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            plan = self.preview(target)
+        self.assertEqual([e["path"] for e in plan["candidates"]], [str(target)])
+
+    def test_changed_checkout_recorded_and_preserved(self):
+        target = self.checkout()
+        plan = self.preview(target)
+        (target / "new").write_text("keep")
+        result = self.apply(plan)
+        self.assertEqual(result["status"], "partial")
+        self.assertTrue(target.exists())
+        self.assertEqual(len(result["errors"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
