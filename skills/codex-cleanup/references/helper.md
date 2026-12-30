@@ -51,6 +51,8 @@ must be finite and non-negative. Eligibility is limited to:
   under `shell_snapshots/`.
 - Every descendant of an eligible directory must be old enough, readable,
   on the same filesystem and free of links, special files and protected names.
+  Git-tracked entries protect the whole candidate, including files staged
+  after preview. Preview and apply both require successful Git inspection.
   A single blocker preserves the whole candidate.
 
 All entries under `tmp/` and unrecognized entries under the other categories

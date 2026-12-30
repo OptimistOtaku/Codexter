@@ -366,6 +366,45 @@ class HomeCleanupTests(unittest.TestCase):
         self.assertEqual(code, 0)
         return result
 
+    def test_tracked_descendant_preserves_whole_candidate(self):
+        file = self.candidate()
+        # A dotfiles repository can contain the home as a subdirectory.
+        repo = self.home.parent
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-f", "--", str(file)], check=True)
+        file.write_text("uncommitted")
+        sibling = file.parent / "sibling"
+        sibling.write_text("keep")
+        for path in (file, sibling, file.parent):
+            os.utime(path, (self.old, self.old))
+        plan = self.preview()
+        self.assertEqual(plan["candidates"], 0)
+        cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual(file.read_text(), "uncommitted")
+        self.assertTrue(sibling.exists())
+
+    def test_snapshot_staged_after_preview_is_preserved(self):
+        subprocess.run(["git", "init", str(self.home)], check=True, capture_output=True)
+        file = self.home / "shell_snapshots/12345678-1234-1234-1234-123456789abc.123.sh"
+        file.write_text("keep")
+        os.utime(file, (self.old, self.old))
+        plan = self.preview()
+        self.assertEqual(plan["candidates"], 1)
+        subprocess.run(["git", "-C", str(self.home), "add", "-f", "--", str(file)], check=True)
+        result, code = cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual((code, result["deleted_files"], result["errors"]), (1, 0, 1))
+        self.assertTrue(file.exists())
+
+    def test_home_git_inspection_failure_preserves_candidate(self):
+        file = self.candidate()
+        plan = self.preview()
+        with patch.object(subprocess, "run", side_effect=FileNotFoundError):
+            with self.assertRaises(cleanup.Refusal):
+                self.preview()
+            result, code = cleanup.home_maintenance(self.home, None, plan["plan"])
+        self.assertEqual((code, result["deleted_files"]), (1, 0))
+        self.assertTrue(file.exists())
+
     def test_recent_descendant_preserves_directory(self):
         file = self.candidate()
         file.write_text("new")

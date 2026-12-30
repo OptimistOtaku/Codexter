@@ -179,7 +179,7 @@ def manifest_for(workspace, base):
     return manifest
 
 
-def tracked_files(workspace, base):
+def tracked_files(workspace, base, roots=ROOTS):
     nearest_metadata = next((parent for parent in (workspace, *workspace.parents)
                              if os.path.lexists(parent / ".git")), None)
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -205,11 +205,11 @@ def tracked_files(workspace, base):
     if nearest_metadata is None or repo != nearest_metadata:
         raise Refusal("Git resolved past the nearest metadata boundary; inspect repository state.")
     try:
-        relative = base.relative_to(repo).as_posix()
+        relative = base.relative_to(repo)
     except ValueError as exc:
         raise Refusal("Repository root does not contain the cleanup run.") from exc
     result = git("ls-files", "--cached", "--full-name", "-z", "--",
-                 f":(literal){relative}/temp", f":(literal){relative}/cache")
+                 *(f":(top,literal){(relative / root).as_posix()}" for root in roots))
     if result.returncode:
         raise Refusal("Cannot inspect tracked files.")
     return {os.path.normcase(str(repo / os.fsdecode(p))) for p in result.stdout.split(b"\0") if p}
@@ -425,6 +425,7 @@ def home_tree(home, path, reference, days):
 
 def home_scan(home, reference, days):
     candidates, skipped = [], []
+    tracked = tracked_files(home, home, (".tmp", "shell_snapshots"))
     for name in (".tmp", "tmp", "shell_snapshots"):
         directory = home / name
         if not os.path.lexists(directory):
@@ -432,6 +433,10 @@ def home_scan(home, reference, days):
         check_path(directory)
         if not directory.is_dir():
             raise Refusal(f"Expected directory: {directory}")
+        # The home index cannot account for a separate repository below it.
+        if os.path.lexists(directory / ".git"):
+            skipped.append({"path": name, "reason": "Nested Git repository"})
+            continue
         for path in sorted(directory.iterdir()):
             relative = path.relative_to(home).as_posix()
             try:
@@ -445,8 +450,11 @@ def home_scan(home, reference, days):
                 )
                 if not eligible:
                     raise Refusal("Unrecognized disposable artifact")
+                entries = home_tree(home, path, reference, days)
+                if any(os.path.normcase(str(home / e["path"])) in tracked for e in entries):
+                    raise Refusal("Candidate contains a Git-tracked entry")
                 candidates.append({"path": relative, "parent_identity": home_identity(directory),
-                                   "entries": home_tree(home, path, reference, days)})
+                                   "entries": entries})
             except (OSError, Refusal, RecursionError) as exc:
                 skipped.append({"path": relative, "reason": str(exc)})
     return candidates, skipped
